@@ -1,12 +1,12 @@
 /**
  * Client for the Xpo Feedback Center. Works in browsers and Node 18+ (uses fetch).
  *
- * User-facing calls (sendFeedback, requestSupport, getKeyInfo) reject with a
- * FeedbackError so your UI can react. Telemetry (captureException,
+ * User-facing calls (sendFeedback, requestSupport, uploadAttachment, getKeyInfo)
+ * reject with a FeedbackError so your UI can react. Telemetry (captureException,
  * captureMessage, track) never throws: reporting must never break your app.
  */
 
-const SDK = "xpo-feedback-js/0.1.0";
+const SDK = "xpo-feedback-js/0.2.0";
 
 export type ErrorLevel = "fatal" | "error" | "warning" | "info";
 
@@ -33,6 +33,44 @@ export interface KeyInfo {
   capabilities: string[];
 }
 
+/** What a file can be attached to. For errors, use the event id that captureException returns. */
+export type AttachmentTarget = "feedback" | "support" | "errors";
+
+/**
+ * A file to attach: a browser `File` (its name and type are used), or bytes or text
+ * with a file name. Text is sent as UTF-8.
+ */
+export type AttachmentInput =
+  | File
+  | {
+      data: Blob | ArrayBuffer | ArrayBufferView | string;
+      filename: string;
+      /** Media type, e.g. "image/png". Default: the Blob's type, else a guess from the file name, else text/plain for text or application/octet-stream. */
+      contentType?: string;
+    };
+
+/** A file the Feedback Center stored. */
+export interface Attachment {
+  id: string;
+  filename: string;
+  content_type: string;
+  size: number;
+  sha256: string;
+}
+
+/** A file that could not be attached, and why. */
+export interface FailedAttachment {
+  filename: string;
+  error: FeedbackError;
+}
+
+/** The id of the item that was sent, and what happened to each of its files. */
+export interface SentWithAttachments {
+  id: string;
+  attachments: Attachment[];
+  failedAttachments: FailedAttachment[];
+}
+
 export interface FeedbackClientOptions {
   /** The software key issued in the Feedback Center dashboard. */
   key: string;
@@ -44,6 +82,8 @@ export interface FeedbackClientOptions {
   /** Extra context sent with every report. */
   context?: Record<string, unknown>;
   timeoutMs?: number;
+  /** Time allowed for each file upload. Default 120000 (2 minutes). */
+  uploadTimeoutMs?: number;
   retries?: number;
   maxBreadcrumbs?: number;
   /** Analytics events are sent when this many are queued… */
@@ -64,6 +104,8 @@ export interface FeedbackInput {
   user?: User;
   context?: Record<string, unknown>;
   metadata?: Record<string, unknown>;
+  /** Files uploaded once the feedback is sent. The key needs the attachments capability. */
+  attachments?: AttachmentInput[];
 }
 
 export interface SupportInput {
@@ -73,6 +115,8 @@ export interface SupportInput {
   user?: User;
   context?: Record<string, unknown>;
   metadata?: Record<string, unknown>;
+  /** Files uploaded once the request is sent. The key needs the attachments capability. */
+  attachments?: AttachmentInput[];
 }
 
 export interface CaptureOptions {
@@ -82,6 +126,8 @@ export interface CaptureOptions {
   user?: User;
   context?: Record<string, unknown>;
   metadata?: Record<string, unknown>;
+  /** Files (a log, a save file, a screenshot) uploaded once the error is sent. Failures are only logged. */
+  attachments?: AttachmentInput[];
 }
 
 interface QueuedEvent {
@@ -139,6 +185,47 @@ function defaultContext(): Record<string, unknown> {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** Types guessed from file names, the same in every Xpo Feedback client. */
+const CONTENT_TYPES: Record<string, string> = {
+  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp",
+  txt: "text/plain", log: "text/plain", csv: "text/csv", json: "application/json",
+  xml: "application/xml", zip: "application/zip", gz: "application/gzip", pdf: "application/pdf",
+  mp4: "video/mp4", wav: "audio/wav",
+};
+
+function guessType(filename: string): string | undefined {
+  const dot = filename.lastIndexOf(".");
+  return dot >= 0 ? CONTENT_TYPES[filename.slice(dot + 1).toLowerCase()] : undefined;
+}
+
+function attachmentBody(file: AttachmentInput): { body: Blob | ArrayBuffer | ArrayBufferView | string; filename: string; contentType: string } {
+  if ("data" in file) {
+    const { data, filename } = file;
+    const guessed = guessType(filename);
+    let fallback: string;
+    if (typeof data === "string") {
+      fallback = !guessed ? "text/plain; charset=utf-8" : guessed.startsWith("text/") ? `${guessed}; charset=utf-8` : guessed;
+    } else {
+      fallback = (typeof Blob !== "undefined" && data instanceof Blob && data.type) || guessed || "application/octet-stream";
+    }
+    return { body: data, filename, contentType: file.contentType || fallback };
+  }
+  const filename = file.name || "file";
+  return { body: file, filename, contentType: file.type || guessType(filename) || "application/octet-stream" };
+}
+
+function attachmentName(file: AttachmentInput): string {
+  return ("data" in file ? file.filename : file.name) || "file";
+}
+
+interface RequestInit_ {
+  json?: unknown;
+  body?: Blob | ArrayBuffer | ArrayBufferView | string;
+  contentType?: string;
+  keepalive?: boolean;
+  timeoutMs?: number;
+}
+
 function describeError(error: unknown): { type?: string; message: string; stacktrace?: string } {
   if (error instanceof Error) {
     return { type: error.name || error.constructor?.name, message: error.message, stacktrace: error.stack };
@@ -156,7 +243,9 @@ export class FeedbackClient {
   readonly anonymousId: string;
   readonly sessionId = randomId();
   private readonly key: string;
-  private readonly opts: Required<Pick<FeedbackClientOptions, "timeoutMs" | "retries" | "maxBreadcrumbs" | "batchSize" | "flushIntervalMs">>;
+  private readonly opts: Required<
+    Pick<FeedbackClientOptions, "timeoutMs" | "uploadTimeoutMs" | "retries" | "maxBreadcrumbs" | "batchSize" | "flushIntervalMs">
+  >;
   private readonly fetchImpl: typeof fetch;
   private context: Record<string, unknown>;
   private user: User | undefined;
@@ -172,6 +261,7 @@ export class FeedbackClient {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
     this.opts = {
       timeoutMs: options.timeoutMs ?? 5000,
+      uploadTimeoutMs: options.uploadTimeoutMs ?? 120_000,
       retries: options.retries ?? 2,
       maxBreadcrumbs: options.maxBreadcrumbs ?? 50,
       batchSize: Math.min(100, Math.max(1, options.batchSize ?? 20)),
@@ -197,21 +287,23 @@ export class FeedbackClient {
 
   // ------------------------------------------------------------------ transport
 
-  private async request<T>(method: "GET" | "POST", path: string, body?: unknown, keepalive = false): Promise<T> {
+  private async request<T>(method: "GET" | "POST", path: string, init: RequestInit_ = {}): Promise<T> {
+    const body = init.json !== undefined ? JSON.stringify(init.json) : init.body;
+    const contentType = init.json !== undefined ? "application/json" : init.contentType;
     let attempt = 0;
     for (;;) {
       const controller = typeof AbortController !== "undefined" ? new AbortController() : undefined;
-      const timeout = controller ? setTimeout(() => controller.abort(), this.opts.timeoutMs) : undefined;
+      const timeout = controller ? setTimeout(() => controller.abort(), init.timeoutMs ?? this.opts.timeoutMs) : undefined;
       try {
         const res = await this.fetchImpl(`${this.baseUrl}/v1${path}`, {
           method,
           headers: {
             Authorization: `Bearer ${this.key}`,
-            ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+            ...(contentType ? { "Content-Type": contentType } : {}),
           },
-          body: body !== undefined ? JSON.stringify(body) : undefined,
+          body: body as BodyInit | undefined,
           signal: controller?.signal,
-          keepalive,
+          keepalive: init.keepalive ?? false,
         });
         if (res.ok) {
           const text = await res.text();
@@ -268,28 +360,75 @@ export class FeedbackClient {
 
   // ------------------------------------------------------------------ feedback & support
 
-  /** Send end-user feedback. Resolves with the ticket id. */
-  async sendFeedback(input: FeedbackInput): Promise<{ id: string }> {
-    return this.request("POST", "/feedback", {
-      message: input.message,
-      category: input.category,
-      rating: input.rating,
-      user: input.user ?? this.user,
-      context: this.mergeContext(input.context),
-      metadata: input.metadata ?? {},
+  /**
+   * Send end-user feedback. Resolves with the ticket id once the feedback is stored,
+   * then its attachments are uploaded: a file that fails is listed in
+   * `failedAttachments` instead of rejecting, because the feedback itself was sent.
+   */
+  async sendFeedback(input: FeedbackInput): Promise<SentWithAttachments> {
+    const { id } = await this.request<{ id: string }>("POST", "/feedback", {
+      json: {
+        message: input.message,
+        category: input.category,
+        rating: input.rating,
+        user: input.user ?? this.user,
+        context: this.mergeContext(input.context),
+        metadata: input.metadata ?? {},
+      },
+    });
+    return { id, ...(await this.uploadAll("feedback", id, input.attachments)) };
+  }
+
+  /** Open a support request. Include the user's email so Xpo can reply. Attachments work as in sendFeedback. */
+  async requestSupport(input: SupportInput): Promise<SentWithAttachments> {
+    const { id } = await this.request<{ id: string }>("POST", "/support", {
+      json: {
+        subject: input.subject,
+        message: input.message,
+        category: input.category,
+        user: input.user ?? this.user,
+        context: this.mergeContext(input.context),
+        metadata: input.metadata ?? {},
+      },
+    });
+    return { id, ...(await this.uploadAll("support", id, input.attachments)) };
+  }
+
+  // ------------------------------------------------------------------ attachments
+
+  /**
+   * Attach a file to feedback, a support request or an error this client sent, using
+   * the id it returned. Needs the attachments capability on the key, the same key the
+   * item was sent with, and the server's limits (25 MB, 5 files, within a day by default).
+   * Rejects with a FeedbackError.
+   */
+  uploadAttachment(target: AttachmentTarget, id: string, file: AttachmentInput): Promise<Attachment> {
+    const { body, filename, contentType } = attachmentBody(file);
+    const query = new URLSearchParams({ filename }).toString();
+    return this.request<Attachment>("POST", `/${target}/${encodeURIComponent(id)}/attachments?${query}`, {
+      body,
+      contentType,
+      timeoutMs: this.opts.uploadTimeoutMs,
     });
   }
 
-  /** Open a support request. Include the user's email so Xpo can reply. */
-  async requestSupport(input: SupportInput): Promise<{ id: string }> {
-    return this.request("POST", "/support", {
-      subject: input.subject,
-      message: input.message,
-      category: input.category,
-      user: input.user ?? this.user,
-      context: this.mergeContext(input.context),
-      metadata: input.metadata ?? {},
-    });
+  private async uploadAll(
+    target: AttachmentTarget,
+    id: string,
+    files: AttachmentInput[] = [],
+  ): Promise<Pick<SentWithAttachments, "attachments" | "failedAttachments">> {
+    const attachments: Attachment[] = [];
+    const failedAttachments: FailedAttachment[] = [];
+    // One at a time: the server counts files per item, and uploads share a rate limit.
+    for (const file of files) {
+      try {
+        attachments.push(await this.uploadAttachment(target, id, file));
+      } catch (err) {
+        const error = err instanceof FeedbackError ? err : new FeedbackError(String((err as Error)?.message ?? err));
+        failedAttachments.push({ filename: attachmentName(file), error });
+      }
+    }
+    return { attachments, failedAttachments };
   }
 
   // ------------------------------------------------------------------ errors
@@ -316,16 +455,22 @@ export class FeedbackClient {
   private async sendError(payload: Record<string, unknown>, options: CaptureOptions): Promise<string | undefined> {
     try {
       const res = await this.request<{ id: string }>("POST", "/errors", {
-        ...payload,
-        fingerprint: options.fingerprint,
-        release: this.options.release,
-        environment: this.options.environment,
-        timestamp: new Date().toISOString(),
-        breadcrumbs: [...this.breadcrumbs],
-        user: options.user ?? this.user,
-        context: this.mergeContext(options.context),
-        metadata: options.metadata ?? {},
+        json: {
+          ...payload,
+          fingerprint: options.fingerprint,
+          release: this.options.release,
+          environment: this.options.environment,
+          timestamp: new Date().toISOString(),
+          breadcrumbs: [...this.breadcrumbs],
+          user: options.user ?? this.user,
+          context: this.mergeContext(options.context),
+          metadata: options.metadata ?? {},
+        },
       });
+      const { failedAttachments } = await this.uploadAll("errors", res.id, options.attachments);
+      for (const failed of failedAttachments) {
+        if (typeof console !== "undefined") console.warn(`[xpo-feedback] could not attach ${failed.filename}:`, failed.error.message);
+      }
       return res.id;
     } catch (err) {
       if (typeof console !== "undefined") console.warn("[xpo-feedback] could not report error:", (err as Error).message);
@@ -396,7 +541,10 @@ export class FeedbackClient {
       while (this.queue.length) {
         const batch = this.queue.splice(0, 100);
         try {
-          await this.request("POST", "/events", { events: batch, context: this.mergeContext() }, options.keepalive);
+          await this.request("POST", "/events", {
+            json: { events: batch, context: this.mergeContext() },
+            keepalive: options.keepalive,
+          });
         } catch (err) {
           const status = err instanceof FeedbackError ? err.status : undefined;
           if (status !== undefined && status >= 400 && status < 500 && status !== 429) continue; // drop bad batch

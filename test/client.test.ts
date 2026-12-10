@@ -16,7 +16,10 @@ function fakeFetch(responses: Array<{ status: number; body?: unknown }> = []) {
       url,
       method: init.method ?? "GET",
       headers: init.headers as Record<string, string>,
-      body: init.body ? JSON.parse(init.body as string) : undefined,
+      body:
+        init.body && (init.headers as Record<string, string>)["Content-Type"] === "application/json"
+          ? JSON.parse(init.body as string)
+          : init.body,
     });
     const next = responses.shift() ?? { status: url.endsWith("/events") ? 202 : 201, body: { id: `id-${calls.length}` } };
     return new Response(next.body !== undefined ? JSON.stringify(next.body) : null, { status: next.status });
@@ -182,5 +185,90 @@ describe("FeedbackClient", () => {
     const f = fakeFetch([{ status: 400, body: { detail: "שגיאה בבקשה" } }]);
     const err = await client(f).sendFeedback({ message: "x" }).catch((e) => e);
     expect(err.message).toBe("400: שגיאה בבקשה");
+  });
+
+  describe("attachments", () => {
+    const stored = (name: string, size = 3) => ({ id: `att-${name}`, filename: name, content_type: "x/y", size, sha256: "00" });
+
+    it("uploads raw bytes with the file name in the query", async () => {
+      const f = fakeFetch([{ status: 201, body: stored("run 42.replay") }]);
+      const bytes = new Uint8Array([0, 1, 2]);
+      const att = await client(f).uploadAttachment("feedback", "item-1", { data: bytes, filename: "run 42.replay" });
+      expect(att.id).toBe("att-run 42.replay");
+      const call = f.calls[0];
+      expect(call.method).toBe("POST");
+      expect(call.url).toBe("https://feedback.test/v1/feedback/item-1/attachments?filename=run+42.replay");
+      expect(call.headers["Content-Type"]).toBe("application/octet-stream");
+      expect(call.headers.Authorization).toBe("Bearer tok");
+      expect(call.body).toBe(bytes);
+    });
+
+    it("uses a File's name and type, and text as UTF-8", async () => {
+      const f = fakeFetch(["shot.png", "game.log", "state.json", "Shot.PNG"].map((n) => ({ status: 201, body: stored(n) })));
+      const c = client(f);
+      const file = new File([new Uint8Array([137, 80])], "shot.png", { type: "image/png" });
+      await c.uploadAttachment("errors", "ev-1", file);
+      expect(f.calls[0].url).toContain("/v1/errors/ev-1/attachments?filename=shot.png");
+      expect(f.calls[0].headers["Content-Type"]).toBe("image/png");
+      expect(f.calls[0].body).toBe(file);
+      await c.uploadAttachment("support", "t-1", { data: "שלום\n", filename: "game.log" });
+      expect(f.calls[1].headers["Content-Type"]).toBe("text/plain; charset=utf-8");
+      await c.uploadAttachment("support", "t-1", { data: "{}", filename: "state.json" });
+      expect(f.calls[2].headers["Content-Type"]).toBe("application/json");
+      await c.uploadAttachment("support", "t-1", { data: new Uint8Array([1]), filename: "Shot.PNG" });
+      expect(f.calls[3].headers["Content-Type"]).toBe("image/png");
+    });
+
+    it("sends feedback, then each file, and reports the ones that failed", async () => {
+      const f = fakeFetch([
+        { status: 201, body: { id: "fb-1" } },
+        { status: 201, body: stored("a.txt") },
+        { status: 403, body: { detail: "This key does not have the 'attachments' capability" } },
+      ]);
+      const res = await client(f).sendFeedback({
+        message: "Crashed",
+        attachments: [
+          { data: "a", filename: "a.txt" },
+          { data: "b", filename: "b.txt" },
+        ],
+      });
+      expect(res.id).toBe("fb-1");
+      expect(res.attachments.map((a) => a.filename)).toEqual(["a.txt"]);
+      expect(res.failedAttachments).toHaveLength(1);
+      expect(res.failedAttachments[0].filename).toBe("b.txt");
+      expect(res.failedAttachments[0].error.status).toBe(403);
+      expect(f.calls.map((c) => c.url.replace("https://feedback.test/v1", ""))).toEqual([
+        "/feedback",
+        "/feedback/fb-1/attachments?filename=a.txt",
+        "/feedback/fb-1/attachments?filename=b.txt",
+      ]);
+    });
+
+    it("attaches files to support requests", async () => {
+      const f = fakeFetch([{ status: 201, body: { id: "t-9" } }, { status: 201, body: stored("save.dat") }]);
+      const res = await client(f).requestSupport({
+        subject: "Lost save",
+        message: "m",
+        attachments: [{ data: new Uint8Array([1]), filename: "save.dat" }],
+      });
+      expect(res).toMatchObject({ id: "t-9", failedAttachments: [] });
+      expect(f.calls[1].url).toContain("/v1/support/t-9/attachments");
+    });
+
+    it("attaches files to an error without ever throwing", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const f = fakeFetch([{ status: 201, body: { id: "ev-7", group_id: "g" } }, { status: 413, body: { detail: "too big" } }]);
+      const id = await client(f).captureException(new Error("boom"), { attachments: [{ data: "log", filename: "game.log" }] });
+      expect(id).toBe("ev-7");
+      expect(f.calls[1].url).toContain("/v1/errors/ev-7/attachments?filename=game.log");
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("game.log"), "413: too big");
+    });
+
+    it("rejects a failed upload with FeedbackError", async () => {
+      const f = fakeFetch([{ status: 409, body: { detail: "An item can have at most 5 attachments" } }]);
+      const err = await client(f).uploadAttachment("feedback", "x", { data: "a", filename: "a" }).catch((e) => e);
+      expect(err).toBeInstanceOf(FeedbackError);
+      expect(err.status).toBe(409);
+    });
   });
 });

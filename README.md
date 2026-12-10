@@ -20,6 +20,7 @@ from Xpo software to the Xpo Feedback Center.
 - [Feedback](#feedback)
 - [Support requests](#support-requests)
 - [Errors and crashes](#errors-and-crashes)
+- [Attachments](#attachments)
 - [Analytics](#analytics)
 - [Checking what a key can do](#checking-what-a-key-can-do)
 - [Error handling](#error-handling)
@@ -35,13 +36,13 @@ Install straight from this repository, pinned to a release tag (needs `git` on t
 machine):
 
 ```bash
-npm install github:xpodev/fbc-client-ts#v0.1.0
+npm install github:xpodev/fbc-client-ts#v0.2.0
 # or
-pnpm add github:xpodev/fbc-client-ts#v0.1.0
-yarn add github:xpodev/fbc-client-ts#v0.1.0
+pnpm add github:xpodev/fbc-client-ts#v0.2.0
+yarn add github:xpodev/fbc-client-ts#v0.2.0
 ```
 
-This adds `"@xpo/feedback": "github:xpodev/fbc-client-ts#v0.1.0"` to your
+This adds `"@xpo/feedback": "github:xpodev/fbc-client-ts#v0.2.0"` to your
 `package.json`. The package manager builds it on install (its `prepare` script runs
 `tsc`), so the first install takes a few extra seconds.
 
@@ -110,6 +111,7 @@ new FeedbackClient({
   environment?: string,        // e.g. "production", "staging"; sent with errors
   context?: Record<string, unknown>, // merged into the context of every report
   timeoutMs?: number,          // per HTTP attempt (default 5000)
+  uploadTimeoutMs?: number,    // per attachment upload attempt (default 120000)
   retries?: number,            // extra attempts on network errors, 429 and 5xx (default 2)
   maxBreadcrumbs?: number,     // breadcrumbs kept for the next error report (default 50)
   batchSize?: number,          // send analytics when this many are queued (default 20, max 100)
@@ -159,7 +161,8 @@ const { id } = await feedback.sendFeedback({
 ```
 
 Resolves with the new ticket's id. Rejects with `FeedbackError` on failure, so you can
-tell the user (see [Error handling](#error-handling)).
+tell the user (see [Error handling](#error-handling)). To send files with it, see
+[Attachments](#attachments).
 
 ## Support requests
 
@@ -174,7 +177,8 @@ await feedback.requestSupport({
 
 Support requests show up in the dashboard's **Support** inbox. Include a way to
 contact the user, or Xpo won't be able to answer. Resolves with `{ id }`; rejects with
-`FeedbackError` on failure.
+`FeedbackError` on failure. Files can be attached the same way as to
+[feedback](#attachments).
 
 ## Errors and crashes
 
@@ -257,6 +261,72 @@ feedback.addBreadcrumb({ message: "Opened order 1042", category: "navigation" })
 feedback.addBreadcrumb({ message: "GET /api/stock -> 503", category: "http", level: "warning", data: { ms: 3100 } });
 ```
 
+## Attachments
+
+Feedback, support requests and error reports can carry files: a screenshot, a log, a
+save file, a replay. **The key needs the `attachments` capability**, which is off
+unless someone turns it on when creating the key in the dashboard. Without it every
+upload fails with 403.
+
+Pass `attachments` and the client uploads each file after the item is sent:
+
+```ts
+const input = document.querySelector<HTMLInputElement>("#screenshot")!;
+
+const result = await feedback.sendFeedback({
+  message: "The chart is cut off",
+  attachments: [...(input.files ?? [])],                         // browser File objects
+});
+// { id, attachments: [{ id, filename, content_type, size, sha256 }], failedAttachments: [] }
+
+if (result.failedAttachments.length) {
+  toast(`Sent, but ${result.failedAttachments.map((f) => f.filename).join(", ")} could not be attached.`);
+}
+```
+
+A file is a browser `File` (its name and type are used) or
+`{ data, filename, contentType? }`, where `data` is a `Blob`, `ArrayBuffer`, typed array
+(such as a Node `Buffer`) or a string (sent as UTF-8 text). Without a `contentType`, the
+type is guessed from the file name (`.png`, `.jpg`, `.txt`, `.log`, `.json`, `.zip` and
+others):
+
+```ts
+import { readFile } from "node:fs/promises";
+
+await feedback.requestSupport({
+  subject: "Import fails",
+  message: "See the attached log.",
+  user: { email: "dana@acme.example" },
+  attachments: [{ data: await readFile("import.log"), filename: "import.log", contentType: "text/plain" }],
+});
+
+await feedback.captureException(err, {
+  attachments: [{ data: JSON.stringify(state), filename: "state.json", contentType: "application/json" }],
+});
+```
+
+The item is sent first. If it fails, the call rejects (or, for errors, resolves with
+`undefined`) and no files are sent. Once it is stored, the files are uploaded one at a
+time. A file that fails doesn't reject the call, because the item itself was sent:
+`sendFeedback` and `requestSupport` list it in `failedAttachments` with its
+`FeedbackError`, and `captureException` / `captureMessage` log it with `console.warn`.
+
+To attach a file later, or to show progress per file, send the item without
+`attachments` and upload each file yourself to the id it returned:
+
+```ts
+const { id } = await feedback.sendFeedback({ message: "Crashed after the boss fight" });
+const stored = await feedback.uploadAttachment("feedback", id, { data: replay, filename: "run-42.replay" });
+```
+
+`uploadAttachment(target, id, file)` takes `"feedback"`, `"support"` or `"errors"` (with
+the event id `captureException` returned) and rejects with `FeedbackError`. Only the key
+that sent an item can attach files to it.
+
+The server limits each file to 25 MB, each item to 5 files, and uploads to the first
+day after the item was sent (default settings; see [Limits](#limits)). Each upload
+attempt may take `uploadTimeoutMs` (2 minutes by default).
+
 ## Analytics
 
 ```ts
@@ -298,8 +368,8 @@ Rejects with `FeedbackError` on failure (for example, 401 for a revoked key).
 
 | Method | On failure |
 |---|---|
-| `sendFeedback`, `requestSupport`, `getKeyInfo` | Reject with `FeedbackError` |
-| `captureException`, `captureMessage` | Resolve with `undefined` and `console.warn` |
+| `sendFeedback`, `requestSupport`, `getKeyInfo`, `uploadAttachment` | Reject with `FeedbackError` (a failed attachment of `sendFeedback` or `requestSupport` is listed in `failedAttachments` instead) |
+| `captureException`, `captureMessage` | Resolve with `undefined` and `console.warn` (a failed attachment is only logged) |
 | `track`, `flush`, `close` | Never throw; events are kept for retry or dropped, as described above |
 
 `FeedbackError` has a readable `message` and `status`, the HTTP status code (`undefined`
@@ -324,8 +394,10 @@ try {
 | Status | Meaning |
 |---|---|
 | 401 | Missing, invalid or revoked key |
-| 403 | The key lacks the capability, or this website's origin isn't allowed for the key |
-| 413 | The request body is too large |
+| 403 | The key lacks the capability, this website's origin isn't allowed for the key, or an attachment came more than a day after its item |
+| 404 | Attaching to an item that doesn't exist or was sent with another key |
+| 409 | The item already has the most attachments allowed |
+| 413 | The request body, or an attached file, is too large |
 | 422 | Invalid input (for example, an empty message or a rating outside 1–5); the message says which field |
 | 429 | Rate limited |
 | 5xx | Server problem (already retried) |
@@ -469,7 +541,11 @@ Enforced by the server; values over a limit are rejected with HTTP 422.
 | Breadcrumbs per report | 200 (the client keeps 50 by default) |
 | Breadcrumb message | 2,000 characters (the client truncates longer ones) |
 | Events per batch / event name | 100 / 128 characters |
-| Request body | 512 KB (default server setting) |
+| Request body | 512 KB (default server setting; attachments don't count) |
+| Attachment size | 25 MB per file (default server setting) |
+| Attachments per item | 5 (default server setting) |
+| Attaching after sending | Within a day (default server setting) |
+| Attachment uploads | 30 per minute per key, and per client address for public keys (default server setting) |
 
 Error and event timestamps more than 10 minutes in the future or 30 days in the past
 are replaced with the time the server received them.
@@ -487,10 +563,11 @@ See [Configuration](#configuration) for the options.
 | `setUser(user \| null)` | `void` | `null` clears the user |
 | `setContext(context)` | `void` | Merged into the context of every later report |
 | `getKeyInfo()` | `Promise<KeyInfo>` | Rejects with `FeedbackError` |
-| `sendFeedback({ message, category?, rating?, user?, context?, metadata? })` | `Promise<{ id: string }>` | Rejects with `FeedbackError` |
-| `requestSupport({ subject, message, category?, user?, context?, metadata? })` | `Promise<{ id: string }>` | Rejects with `FeedbackError` |
-| `captureException(error, { level?, fingerprint?, user?, context?, metadata? })` | `Promise<string \| undefined>` | Never rejects |
-| `captureMessage(message, { level?, fingerprint?, user?, context?, metadata? })` | `Promise<string \| undefined>` | Never rejects |
+| `sendFeedback({ message, category?, rating?, user?, context?, metadata?, attachments? })` | `Promise<SentWithAttachments>` | Rejects with `FeedbackError` |
+| `requestSupport({ subject, message, category?, user?, context?, metadata?, attachments? })` | `Promise<SentWithAttachments>` | Rejects with `FeedbackError` |
+| `uploadAttachment(target, id, file)` | `Promise<Attachment>` | Rejects with `FeedbackError` |
+| `captureException(error, { level?, fingerprint?, user?, context?, metadata?, attachments? })` | `Promise<string \| undefined>` | Never rejects |
+| `captureMessage(message, { level?, fingerprint?, user?, context?, metadata?, attachments? })` | `Promise<string \| undefined>` | Never rejects |
 | `addBreadcrumb({ message, category?, level?, data?, timestamp? })` | `void` | |
 | `installGlobalHandlers()` | `() => void` | Returns a function that removes the handlers |
 | `track(name, properties?, { userId? })` | `void` | Queued |
@@ -500,8 +577,11 @@ See [Configuration](#configuration) for the options.
 ### Types
 
 `FeedbackClientOptions`, `User`, `FeedbackInput`, `SupportInput`, `CaptureOptions`,
-`Breadcrumb`, `ErrorLevel` (`"fatal" | "error" | "warning" | "info"`) and `KeyInfo` are
-exported for TypeScript users.
+`Breadcrumb`, `ErrorLevel` (`"fatal" | "error" | "warning" | "info"`), `KeyInfo`,
+`AttachmentTarget` (`"feedback" | "support" | "errors"`), `AttachmentInput`,
+`Attachment` (`{ id, filename, content_type, size, sha256 }`), `FailedAttachment`
+(`{ filename, error }`) and `SentWithAttachments` (`{ id, attachments,
+failedAttachments }`) are exported for TypeScript users.
 
 ### `FeedbackError`
 

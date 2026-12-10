@@ -1,6 +1,6 @@
 {
   "name": "@xpo/feedback",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Client for the Xpo Feedback Center: feedback, support requests, error reports and analytics. Works in browsers and Node 18+.",
   "keywords": [
     "feedback",
