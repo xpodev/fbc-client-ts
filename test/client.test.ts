@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { File as NodeFile } from "node:buffer";
 
 import { FeedbackClient, FeedbackError } from "../src/index.js";
 
@@ -206,7 +207,9 @@ describe("FeedbackClient", () => {
     it("uses a File's name and type, and text as UTF-8", async () => {
       const f = fakeFetch(["shot.png", "game.log", "state.json", "Shot.PNG"].map((n) => ({ status: 201, body: stored(n) })));
       const c = client(f);
-      const file = new File([new Uint8Array([137, 80])], "shot.png", { type: "image/png" });
+      // Node 18 has File only in node:buffer; browsers and Node 20+ have it globally.
+      const FileImpl = (globalThis.File ?? NodeFile) as typeof File;
+      const file = new FileImpl([new Uint8Array([137, 80])], "shot.png", { type: "image/png" });
       await c.uploadAttachment("errors", "ev-1", file);
       expect(f.calls[0].url).toContain("/v1/errors/ev-1/attachments?filename=shot.png");
       expect(f.calls[0].headers["Content-Type"]).toBe("image/png");
